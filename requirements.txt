@@ -1,0 +1,7 @@
+# minimal requirements (python >=3.8)
+numpy
+pandas
+torch>=1.10
+tqdm
+matplotlib
+scikit-learn
