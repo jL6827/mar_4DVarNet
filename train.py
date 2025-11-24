@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """
 Train / evaluate template for sparse ocean observations -> full-grid reconstruction
-Uses processed_data_mean.csv as input (file name fixed as requested).
+
+Supports two modes:
+1) Separate train/test CSVs provided via --train_csv and --test_csv: use them directly.
+2) Single CSV provided via --data_csv: perform 85%/15% random split by date (legacy behavior).
+
+Examples:
+  # using separate CSVs
+  python train.py --train_csv processed_data_mean_train.csv --test_csv processed_data_mean_test.csv --epochs 50
+
+  # using single CSV (legacy)
+  python train.py --data_csv processed_data_mean.csv --epochs 50
 """
 import os
 import argparse
-from pathlib import Path
 import random
 import numpy as np
 import torch
-from torch import nn
+torch.backends.cudnn.benchmark = True
 from torch.utils.data import DataLoader
 from dataset import OceanDailyDataset, collate_fn
 from model import UnrolledRecon
@@ -18,7 +27,10 @@ from tqdm import tqdm
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data_csv", type=str, default="processed_data_mean.csv")
+    parser.add_argument("--data_csv", type=str, default=None,
+                        help="(legacy) single CSV containing all dates; will be split 85/15 by date if --train_csv/--test_csv not provided")
+    parser.add_argument("--train_csv", type=str, default=None, help="optional: CSV for training days")
+    parser.add_argument("--test_csv", type=str, default=None, help="optional: CSV for testing days")
     parser.add_argument("--out_dir", type=str, default="outputs")
     parser.add_argument("--nx", type=int, default=None, help="grid x size (lon). If None use config default")
     parser.add_argument("--ny", type=int, default=None, help="grid y size (lat). If None use config default")
@@ -37,12 +49,11 @@ def train_epoch(model, loader, optim, device):
     total_loss = 0.0
     n_batches = 0
     for batch in tqdm(loader, desc="train batches"):
-        x0 = batch["init_grid"].to(device)               # [B, C, nz, ny, nx]
+        x0 = batch["init_grid"].to(device)
         obs_grid = batch["obs_grid"].to(device)
-        obs_mask = batch["obs_mask"].to(device)          # 1 at observed entries
+        obs_mask = batch["obs_mask"].to(device)
         optim.zero_grad()
-        pred = model(x0, obs_grid, obs_mask)             # predict full grid
-        # compute MAE at observed points only
+        pred = model(x0, obs_grid, obs_mask)
         loss = torch.abs(pred - obs_grid)
         loss = (loss * obs_mask).sum() / (obs_mask.sum() + 1e-8)
         loss.backward()
@@ -74,33 +85,41 @@ def main():
     torch.manual_seed(args.seed)
     ensure_dir(args.out_dir)
 
-    # Load config / dataset
-    config = load_config()  # default config values
-    # override grid sizes if provided
-    if args.nx: config["nx"] = args.nx
-    if args.ny: config["ny"] = args.ny
-    if args.nz: config["nz"] = args.nz
-    if args.base_channels: config["base_channels"] = args.base_channels
+    cfg = load_config()
+    if args.nx: cfg["nx"] = args.nx
+    if args.ny: cfg["ny"] = args.ny
+    if args.nz: cfg["nz"] = args.nz
+    if args.base_channels: cfg["base_channels"] = args.base_channels
 
-    # create dataset: dataset will auto choose grid based on CSV extents if nx/ny/nz None
-    dataset = OceanDailyDataset(args.data_csv, nx=config["nx"], ny=config["ny"], nz=config["nz"])
-    # dataset exposes .dates list; do 85/15 split by unique dates
-    train_dates, test_dates = make_split(dataset.dates, train_frac=0.85, seed=args.seed)
-    train_ds = dataset.subset_by_dates(train_dates)
-    test_ds = dataset.subset_by_dates(test_dates)
+    # Decide dataset mode
+    if args.train_csv and args.test_csv:
+        # Mode A: use provided train/test CSVs
+        print(f"Using separate train/test CSVs:\n  train: {args.train_csv}\n  test:  {args.test_csv}")
+        train_dataset = OceanDailyDataset(args.train_csv, nx=cfg["nx"], ny=cfg["ny"], nz=cfg["nz"])
+        test_dataset = OceanDailyDataset(args.test_csv, nx=cfg["nx"], ny=cfg["ny"], nz=cfg["nz"])
+    else:
+        # Mode B: single CSV expected (legacy)
+        data_csv = args.data_csv if args.data_csv else "processed_data_mean.csv"
+        print(f"Using single CSV and splitting by date (85/15): {data_csv}")
+        full_dataset = OceanDailyDataset(data_csv, nx=cfg["nx"], ny=cfg["ny"], nz=cfg["nz"])
+        train_dates, test_dates = make_split(full_dataset.dates, train_frac=0.85, seed=args.seed)
+        train_dataset = full_dataset.subset_by_dates(train_dates)
+        test_dataset = full_dataset.subset_by_dates(test_dates)
 
-    print(f"Total days: {len(dataset.dates)}, train days: {len(train_dates)}, test days: {len(test_dates)}")
-    print(f"Grid shape (nx,ny,nz): {dataset.nx,dataset.ny,dataset.nz}; channels: {dataset.n_vars}")
-    print(f"Model base_channels: {config.get('base_channels', 16)}")
+    print(f"Train days: {len(train_dataset)}, Test days: {len(test_dataset)}")
+    print(f"Grid shape (nx,ny,nz): ({cfg['nx']}, {cfg['ny']}, {cfg['nz']}); channels: {train_dataset.parent.n_vars if hasattr(train_dataset, 'parent') else train_dataset.n_vars}")
+    print(f"Model base_channels: {cfg.get('base_channels', 16)}")
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn)
-    test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn)
+    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn)
 
     device = torch.device(args.device)
-    in_ch = dataset.n_vars * 2
-    out_ch = dataset.n_vars
+    # dataset might be subset wrapper; get n_vars robustly
+    n_vars = train_dataset.parent.n_vars if hasattr(train_dataset, "parent") else train_dataset.n_vars
+    in_ch = n_vars * 2
+    out_ch = n_vars
     model = UnrolledRecon(in_ch=in_ch, out_ch=out_ch, K=args.K,
-                         base_channels=config.get("base_channels", 16)).to(device)
+                         base_channels=cfg.get("base_channels", 16)).to(device)
     optim = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     best_mae = 1e9
@@ -109,7 +128,6 @@ def main():
         train_loss = train_epoch(model, train_loader, optim, device)
         test_mae = eval_epoch(model, test_loader, device)
         print(f"Epoch {epoch} - train_loss(MAE@obs)={train_loss:.6f}  test_MAE@obs={test_mae:.6f}")
-        # save checkpoint
         ckpt_path = os.path.join(args.out_dir, f"ckpt_epoch{epoch}.pt")
         save_checkpoint({"epoch": epoch, "model_state": model.state_dict(), "optim_state": optim.state_dict()}, ckpt_path)
         if test_mae < best_mae:
